@@ -26,6 +26,10 @@ public sealed class GpuSoundGrid : ISoundSolver
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _wall;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<uint>> _paint;
     private bool _flipped;
+    // Pinned: the driver reads and writes these directly, so the GC must not move them.
+    private readonly float[] _pinSamples = GC.AllocateArray<float>(WavePhysics.MaxSources * WavePhysics.MaxSteps, pinned: true);
+    private readonly float[] _pinEars = GC.AllocateArray<float>(2 * WavePhysics.MaxSteps, pinned: true);
+    private uint[] _pinImage = [];
 
     public readonly struct StepArgs(int width, int height, int step, int steps, int left, int right, float courant)
     {
@@ -57,6 +61,7 @@ public sealed class GpuSoundGrid : ISoundSolver
         Width = tilesX * PerTile;
         Height = tilesY * PerTile;
         _size = Width * Height;
+        _pinImage = GC.AllocateArray<uint>(_size, pinned: true);
         float r = WavePhysics.SpeedOfSound * PerTile / (Rate * WavePhysics.TileMeters);
         _courant = r * r;
 
@@ -68,12 +73,12 @@ public sealed class GpuSoundGrid : ISoundSolver
         _samples = _device.Allocate1D<float>(WavePhysics.MaxSources * WavePhysics.MaxSteps);
         _history = _device.Allocate1D<float>(2 * WavePhysics.MaxSteps);
         _slots = _device.Allocate1D<int>(_size);
-        _hSlots = new int[_size];
+        _hSlots = GC.AllocateArray<int>(_size, pinned: true);
         Array.Fill(_hSlots, -1);
         _slots.CopyFromCPU(_hSlots);
-        _hRight = new float[_size];
-        _hDown = new float[_size];
-        _hLoss = new float[_size];
+        _hRight = GC.AllocateArray<float>(_size, pinned: true);
+        _hDown = GC.AllocateArray<float>(_size, pinned: true);
+        _hLoss = GC.AllocateArray<float>(_size, pinned: true);
         _kernel = _device.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>,
             ArrayView<float>, ArrayView<int>, ArrayView<float>, ArrayView<float>, StepArgs>(Step);
         _image = _device.Allocate1D<uint>(_size);
@@ -120,9 +125,10 @@ public sealed class GpuSoundGrid : ISoundSolver
         _right.CopyFromCPU(_hRight);
         _down.CopyFromCPU(_hDown);
         _loss.CopyFromCPU(_hLoss);
-        int[] mask = new int[_size];
+        int[] mask = GC.AllocateArray<int>(_size, pinned: true);
         for (int i = 0; i < _size; i++) mask[i] = wallTiles[i % Width / PerTile, i / Width / PerTile] ? 1 : 0;
         _wall.CopyFromCPU(mask);
+        _device.Synchronize();
     }
 
     public void Run(int steps, int[] sourceCells, int sourceCount, float[] sourceSamples, int leftCell, int rightCell, float[] ears)
@@ -135,10 +141,13 @@ public sealed class GpuSoundGrid : ISoundSolver
             _activeCells = sourceCells.AsSpan(0, sourceCount).ToArray();
             for (int n = 0; n < sourceCount; n++) _hSlots[_activeCells[n]] = n;
             _slots.CopyFromCPU(_hSlots);
+            _device.Synchronize();
         }
         if (sourceCount > 0)
         {
-            _samples.View.SubView(0, sourceCount * steps).CopyFromCPU(ref sourceSamples[0], sourceCount * steps);
+            Array.Copy(sourceSamples, _pinSamples, sourceCount * steps);
+            _samples.View.SubView(0, sourceCount * steps).CopyFromCPU(ref _pinSamples[0], sourceCount * steps);
+            _device.Synchronize();
         }
         for (int t = 0; t < steps; t++)
         {
@@ -147,14 +156,18 @@ public sealed class GpuSoundGrid : ISoundSolver
                 new StepArgs(Width, Height, t, steps, leftCell, rightCell, _courant));
             _flipped = !_flipped;
         }
-        _history.View.SubView(0, 2 * steps).CopyToCPU(ref ears[0], 2 * steps);
+        _history.View.SubView(0, 2 * steps).CopyToCPU(ref _pinEars[0], 2 * steps);
+        _device.Synchronize();
+        Array.Copy(_pinEars, ears, 2 * steps);
     }
 
     public void ReadImage(uint[] destination)
     {
         _device.Bind();
         _paint(_size, (_flipped ? _b : _a).View, _wall.View, _image.View);
-        _image.CopyToCPU(destination);
+        _image.CopyToCPU(_pinImage);
+        _device.Synchronize();
+        _pinImage.CopyTo(destination, 0);
     }
 
     public void Clear()

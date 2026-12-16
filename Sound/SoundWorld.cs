@@ -80,6 +80,30 @@ public sealed class SoundWorld : IDisposable
         if (facing != Output.Facing) Output.Facing = facing;
     }
 
+    /// <summary>Loads a folder of floor materials (see the README). Do this once, while the level loads.</summary>
+    public FootstepLibrary LoadFootsteps(string folder) => new(folder, Solver);
+
+    /// <summary>Plays the listener's own footsteps. Call every frame with that character's <see cref="Footsteps"/>.</summary>
+    /// <param name="moved">Tiles actually covered this frame.</param>
+    public void UpdateOwnFootsteps(Footsteps steps, float dt, Vector2 moved, string material,
+        bool airborne = false, bool sneaking = false, float volumeDb = 0f)
+    {
+        float level = MathF.Pow(10f, volumeDb / 20f);
+        steps.Update(dt, moved * WavePhysics.TileMeters, material, airborne, sneaking,
+            (clip, gain, rate, _) => Output.WithEngine(e => e.PlayAtListener(clip, 0, 0, gain * level, rate)));
+    }
+
+    /// <summary>Plays another character's footsteps where they are standing. One <see cref="Footsteps"/> per character.</summary>
+    /// <param name="moved">Tiles actually covered this frame.</param>
+    public void UpdateFootsteps(Footsteps steps, float dt, Vector2 position, Vector2 moved, string material,
+        bool airborne = false, bool sneaking = false, float volumeDb = 0f)
+    {
+        float level = MathF.Pow(10f, volumeDb / 20f);
+        var (x, y) = Tile(position);
+        steps.Update(dt, moved * WavePhysics.TileMeters, material, airborne, sneaking,
+            (clip, gain, rate, _) => Output.WithEngine(e => e.Play(clip, x, y, false, gain * level, rate)));
+    }
+
     public void SetWall(int x, int y, bool solid)
     {
         if (_walls[x, y] == solid) return;

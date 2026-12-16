@@ -29,6 +29,31 @@ _sound.Dispose();
 
 `Output` has `Volume`, `TimeScale`, `SoftClip` and the visualiser image (`TryGetImage`). `FolderWatcher` loads sounds from a folder as they appear.
 
+## Footsteps
+
+Modelled on [Presence Footsteps](https://github.com/Sollace/Presence-Footsteps): steps fire on distance covered, with walk and run takes, a scuff on stopping or turning back, a double hit on landing and a little random pitch and volume.
+
+```csharp
+// OnEnter
+_floors = _sound.LoadFootsteps("Content/audio/footsteps");
+_mine   = new Footsteps(_floors);
+_theirs = new Footsteps(_floors);   // one per character
+
+// Update (positions and movement in tiles)
+_sound.UpdateOwnFootsteps(_mine, dt, player.Moved, "wood", airborne: player.InAir, sneaking: player.Sneaking);
+_sound.UpdateFootsteps(_theirs, dt, npc.TilePosition, npc.Moved, "concrete");
+```
+
+No recordings are included. A floor material is a folder of audio files, named by event:
+
+```
+Content/audio/footsteps/
+  wood/   wood_walk1.ogg  wood_walk2.ogg  wood_run1.ogg  wood_wander1.ogg ...
+  gravel/ gravel_walk1.ogg ...  gravel_land1.ogg ...
+```
+
+Only `_walk` is required. `_run`, `_wander` (scuff) and `_land` are optional. Presence Footsteps' own files already use this naming (`src/main/resources/assets/presencefootstepsmono/sounds/`); they are under PolyForm Shield 1.0.0, so read and keep their licence if you use them.
+
 ## Requirements and limits
 
 - .NET 8, Linux x64 (only the Linux `libbass.so` is bundled).

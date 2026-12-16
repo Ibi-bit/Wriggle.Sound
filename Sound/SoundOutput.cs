@@ -120,6 +120,9 @@ public sealed class SoundOutput : IDisposable
 
         if (IsReady)
         {
+            // The first render compiles the GPU kernels. Doing that here, not on the worker,
+            // stops it racing with clips the caller loads straight after this returns.
+            engine.Render(new float[SoundEngine.BlockSamples * 2]);
             _worker.Start();
             Bass.ChannelPlay(_stream);
         }

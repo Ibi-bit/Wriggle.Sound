@@ -95,6 +95,17 @@ public sealed class SoundClip
         return FromSamples(Path.GetFileNameWithoutExtension(path), mono, solver);
     }
 
+    /// <summary>Loads a one-shot at its recorded level: no normalising, loudness boost or saturation.</summary>
+    public static SoundClip LoadRecorded(string path, ISoundSolver solver, float gain)
+    {
+        float[] mono = Decode(path);
+        for (int i = 0; i < mono.Length; i++) mono[i] *= gain;
+        string name = Path.GetFileNameWithoutExtension(path);
+        SoundClip clip = Build(name, OneShot(mono), solver);
+        clip._looped = new Lazy<SoundClip>(() => BuildLoop(name, Seamless(mono, solver.Upsample), solver));
+        return clip;
+    }
+
     public static SoundClip FromSamples(string name, float[] mono, ISoundSolver solver)
     {
         float peak = 0f;

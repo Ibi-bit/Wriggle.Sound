@@ -23,7 +23,9 @@ public sealed class SoundEngine
         public required SoundClip Clip;
         public int X, Y;
         public bool Loop;
-        public float Gain;
+        public float Gain, Rate = 1f;
+        public bool Follow;
+        public int OffsetX, OffsetY;
         public long Start;
         public bool Fresh = true;
         public bool Stopping;
@@ -33,13 +35,14 @@ public sealed class SoundEngine
     private readonly ISoundSolver _solver;
     private readonly bool[,] _walls;
     private readonly int _tilesX, _tilesY;
-    private readonly float[] _openDistance;
+    private float[] _openDistance, _nextOpenDistance;
+    private Task? _pathTask;
     private readonly List<Source> _sources = [];
     private readonly int[] _cells = new int[WavePhysics.MaxSources];
     private readonly float[] _injection = new float[WavePhysics.MaxSources * WavePhysics.MaxSteps];
     private readonly float[] _history = new float[2 * WavePhysics.MaxSteps];
     /// <summary>Per tile: the tile a sound from there appears to come from (itself if visible, else e.g. a doorway).</summary>
-    private readonly int[] _apparent;
+    private int[] _apparent, _nextApparent;
     private struct LowBand { public Biquad F1, F2; public float Previous, Last, Offset; }
     private readonly LowBand[] _low = new LowBand[2];
     private readonly int[] _earCell = new int[2];
@@ -88,6 +91,8 @@ public sealed class SoundEngine
         _tilesY = walls.GetLength(1);
         _openDistance = new float[_tilesX * _tilesY];
         _apparent = new int[_tilesX * _tilesY];
+        _nextOpenDistance = new float[_tilesX * _tilesY];
+        _nextApparent = new int[_tilesX * _tilesY];
         ListenerX = listenerX;
         ListenerY = listenerY;
         ResetLowBand();
@@ -137,12 +142,30 @@ public sealed class SoundEngine
         ListenerY = y;
         _pathsDirty = _listenerMoved = true;
         PlaceEars();
+        foreach (Source s in _sources)
+            if (s.Follow) Attach(s);
     }
 
-    public void Play(SoundClip clip, int x, int y, bool loop, float gain)
+    /// <summary>Plays a one-shot that stays with the listener, e.g. their own footsteps. The offset is in tiles.</summary>
+    public void PlayAtListener(SoundClip clip, int offsetX, int offsetY, float gain, float rate = 1f)
     {
         if (_sources.Count >= WavePhysics.MaxSources) return;
-        _sources.Add(new Source { Clip = loop ? clip.Looped : clip, X = x, Y = y, Loop = loop, Gain = gain, Start = _time });
+        var source = new Source { Clip = clip, Gain = gain, Rate = rate, Follow = true, OffsetX = offsetX, OffsetY = offsetY, Start = _time };
+        Attach(source);
+        _sources.Add(source);
+    }
+
+    private void Attach(Source s)
+    {
+        int x = Math.Clamp(ListenerX + s.OffsetX, 0, _tilesX - 1), y = Math.Clamp(ListenerY + s.OffsetY, 0, _tilesY - 1);
+        (s.X, s.Y) = _walls[x, y] ? (ListenerX, ListenerY) : (x, y);
+    }
+
+    /// <param name="rate">Playback speed and pitch, for one-shots.</param>
+    public void Play(SoundClip clip, int x, int y, bool loop, float gain, float rate = 1f)
+    {
+        if (_sources.Count >= WavePhysics.MaxSources) return;
+        _sources.Add(new Source { Clip = loop ? clip.Looped : clip, X = x, Y = y, Loop = loop, Gain = gain, Rate = loop ? 1f : rate, Start = _time });
     }
 
     public bool RemoveEmitterNear(int x, int y, int radius)
@@ -176,11 +199,7 @@ public sealed class SoundEngine
             _solver.SetMaterials(_walls, _wallDamping, _airDamping);
             _materialsDirty = false;
         }
-        if (_pathsDirty)
-        {
-            ComputeOpenDistances();
-            _pathsDirty = false;
-        }
+        UpdateOpenDistances();
 
         int up = _solver.Upsample, steps = BlockSamples / up;
         long step0 = _time / up;
@@ -204,7 +223,12 @@ public sealed class SoundEngine
                 if (s.Loop) k %= grid.Length;
                 float fade = s.Stopping ? 1f - (t + 1f) / steps : 1f;
                 if (s.Loop) fade *= MathF.Min(1f, (local + t) * up / 512f);
-                if (k < grid.Length) _injection[n * steps + t] += grid[k] * s.Gain * fade;
+                if (s.Rate != 1f)
+                {
+                    float v = Read(grid, k * (double)s.Rate, false);
+                    _injection[n * steps + t] += v * s.Gain * fade;
+                }
+                else if (k < grid.Length) _injection[n * steps + t] += grid[k] * s.Gain * fade;
             }
         }
         _solver.Run(steps, _cells, _slotOfCell.Count, _injection, _earCell[0], _earCell[1], _history);
@@ -249,7 +273,7 @@ public sealed class SoundEngine
         }
 
         // Keep finished one-shots alive long enough for the last delayed sample to arrive.
-        _sources.RemoveAll(s => s.Stopping || (!s.Loop && _time - s.Start > s.Clip.High.Length + SoundClip.Rate));
+        _sources.RemoveAll(s => s.Stopping || (!s.Loop && _time - s.Start > s.Clip.High.Length / s.Rate + SoundClip.Rate));
         _time += BlockSamples;
     }
 
@@ -284,8 +308,8 @@ public sealed class SoundEngine
         {
             float mix = (i + 1f) / BlockSamples;
             long now = _time + i - s.Start;
-            float x = Read(data, now - target.Delay, s.Loop);
-            if (jumped) x = x * mix + Read(data, now - path.Delay, s.Loop) * (1f - mix);
+            float x = Read(data, (now - target.Delay) * (double)s.Rate, s.Loop);
+            if (jumped) x = x * mix + Read(data, (now - path.Delay) * (double)s.Rate, s.Loop) * (1f - mix);
             float a = path.Smooth + (target.Smooth - path.Smooth) * mix;
             path.State1 += (x - path.State1) * a;
             path.State2 += (path.State1 - path.State2) * a;
@@ -374,7 +398,9 @@ public sealed class SoundEngine
         Treble = treble,
     };
 
-    private float WallMeters(int x, int y, float length)
+    private float WallMeters(int x, int y, float length) => WallMeters(x, y, length, ListenerX, ListenerY);
+
+    private float WallMeters(int x, int y, float length, int listenerX, int listenerY)
     {
         if (length < 0.0001f) return 0f;
         int samples = Math.Max(1, (int)MathF.Ceiling(length * 4f));
@@ -382,24 +408,46 @@ public sealed class SoundEngine
         for (int i = 0; i < samples; i++)
         {
             float t = (i + 0.5f) / samples;
-            int cx = (int)MathF.Floor(x + 0.5f + (ListenerX - x) * t);
-            int cy = (int)MathF.Floor(y + 0.5f + (ListenerY - y) * t);
+            int cx = (int)MathF.Floor(x + 0.5f + (listenerX - x) * t);
+            int cy = (int)MathF.Floor(y + 0.5f + (listenerY - y) * t);
             if (_walls[cx, cy]) hits++;
         }
         return hits * length / samples * WavePhysics.TileMeters;
     }
 
-    private void ComputeOpenDistances()
+    /// <summary>The search is too slow for the audio thread while walking, so only the first one blocks.</summary>
+    private void UpdateOpenDistances()
     {
-        Array.Fill(_openDistance, float.PositiveInfinity);
+        if (_pathTask is { IsCompleted: true })
+        {
+            _pathTask.GetAwaiter().GetResult();
+            _pathTask = null;
+            (_openDistance, _nextOpenDistance) = (_nextOpenDistance, _openDistance);
+            (_apparent, _nextApparent) = (_nextApparent, _apparent);
+        }
+        if (!_pathsDirty || _pathTask is not null) return;
+        _pathsDirty = false;
+        int x = ListenerX, y = ListenerY;
+        if (_time == 0) ComputeOpenDistances(x, y, _openDistance, _apparent);
+        else
+        {
+            float[] distances = _nextOpenDistance;
+            int[] apparent = _nextApparent;
+            _pathTask = Task.Run(() => ComputeOpenDistances(x, y, distances, apparent));
+        }
+    }
+
+    private void ComputeOpenDistances(int listenerX, int listenerY, float[] openDistance, int[] apparentFrom)
+    {
+        Array.Fill(openDistance, float.PositiveInfinity);
         var queue = new PriorityQueue<int, float>();
-        int start = ListenerY * _tilesX + ListenerX;
-        for (int i = 0; i < _apparent.Length; i++) _apparent[i] = i;
-        _openDistance[start] = 0f;
+        int start = listenerY * _tilesX + listenerX;
+        for (int i = 0; i < apparentFrom.Length; i++) apparentFrom[i] = i;
+        openDistance[start] = 0f;
         queue.Enqueue(start, 0f);
         while (queue.TryDequeue(out int node, out float distance))
         {
-            if (distance > _openDistance[node]) continue;
+            if (distance > openDistance[node]) continue;
             int x = node % _tilesX, y = node / _tilesX;
             for (int oy = -1; oy <= 1; oy++)
             for (int ox = -1; ox <= 1; ox++)
@@ -409,11 +457,11 @@ public sealed class SoundEngine
                 if (_walls[nx, ny] || (ox != 0 && oy != 0 && (_walls[x, ny] || _walls[nx, y]))) continue;
                 float d = distance + (ox != 0 && oy != 0 ? 1.4142f : 1f);
                 int next = ny * _tilesX + nx;
-                if (d < _openDistance[next])
+                if (d < openDistance[next])
                 {
-                    _openDistance[next] = d;
-                    float reach = MathF.Sqrt((nx - ListenerX) * (nx - ListenerX) + (ny - ListenerY) * (ny - ListenerY));
-                    _apparent[next] = WallMeters(nx, ny, reach) > 0f ? _apparent[node] : next;
+                    openDistance[next] = d;
+                    float reach = MathF.Sqrt((nx - listenerX) * (nx - listenerX) + (ny - listenerY) * (ny - listenerY));
+                    apparentFrom[next] = WallMeters(nx, ny, reach, listenerX, listenerY) > 0f ? apparentFrom[node] : next;
                     queue.Enqueue(next, d);
                 }
             }
