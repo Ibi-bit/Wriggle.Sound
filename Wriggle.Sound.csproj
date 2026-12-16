@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Wriggle.Sound</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ILGPU" Version="1.5.3" />
+    <PackageReference Include="ManagedBass" Version="4.0.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="libs/linux-x64/libbass.so" Link="libbass.so" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
