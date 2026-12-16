@@ -35,7 +35,7 @@ Modelled on [Presence Footsteps](https://github.com/Sollace/Presence-Footsteps):
 
 ```csharp
 // OnEnter
-_floors = _sound.LoadFootsteps("Content/audio/footsteps");
+_floors = _sound.LoadFootsteps(Path.Combine(AppContext.BaseDirectory, "Content/audio/footsteps"));
 _mine   = new Footsteps(_floors);
 _theirs = new Footsteps(_floors);   // one per character
 
@@ -44,7 +44,9 @@ _sound.UpdateOwnFootsteps(_mine, dt, player.Moved, "wood", airborne: player.InAi
 _sound.UpdateFootsteps(_theirs, dt, npc.TilePosition, npc.Moved, "concrete");
 ```
 
-No recordings are included. A floor material is a folder of audio files, named by event:
+Recordings for `concrete`, `grass`, `gravel`, `lino`, `marble`, `rug`, `squeakywood` and `wood` are included and copied to `Content/audio/footsteps/` in your build output. They are from Presence Footsteps, included with permission, under PolyForm Shield 1.0.0 (see [`footsteps/LICENSE.md`](footsteps/LICENSE.md)); keep that file with them if you redistribute them.
+
+To add your own, a floor material is a folder of audio files, named by event:
 
 ```
 Content/audio/footsteps/
@@ -52,7 +54,7 @@ Content/audio/footsteps/
   gravel/ gravel_walk1.ogg ...  gravel_land1.ogg ...
 ```
 
-Only `_walk` is required. `_run`, `_wander` (scuff) and `_land` are optional. Presence Footsteps' own files already use this naming (`src/main/resources/assets/presencefootstepsmono/sounds/`); they are under PolyForm Shield 1.0.0, so read and keep their licence if you use them.
+Only `_walk` is required. `_run`, `_wander` (scuff) and `_land` are optional.
 
 ## Requirements and limits
 
