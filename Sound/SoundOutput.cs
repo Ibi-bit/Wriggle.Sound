@@ -1,11 +1,13 @@
-using ManagedBass;
+using Raylib_cs;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Wriggle.Sound;
 
 /// <summary>
-/// Runs a <see cref="SoundEngine"/> on its own thread, paced by the audio device, and plays the result through BASS.
+/// Runs a <see cref="SoundEngine"/> on its own thread, paced by the audio device, and plays the result through a raylib audio stream.
+/// Call <c>Raylib.InitAudioDevice()</c> first. Only one can be open at a time.
 /// The ring holds finished audio in simulation time; time scale is applied as playback speed.
 /// </summary>
 public sealed class SoundOutput : IDisposable
@@ -27,7 +29,8 @@ public sealed class SoundOutput : IDisposable
     private readonly ISoundSolver _solver;
     private readonly SoundEngine _engine;
     private readonly Thread _worker;
-    private readonly StreamProcedure? _callback;
+    // raylib's stream callback has no user pointer, so it finds its instance here.
+    private static SoundOutput? _active;
     private readonly uint[] _image;
     private readonly uint[] _imageBack;
     private int _imageVersion;
@@ -38,9 +41,8 @@ public sealed class SoundOutput : IDisposable
     /// <summary>Snapshots for drawing, so the UI never waits for the simulation.</summary>
     public (int X, int Y, string Name)[] Emitters => _emitters;
     public int SoundCount => _soundCount;
-    private short[] _pcm = new short[4096];
-    private int _stream;
-    private readonly bool _bassInitialized;
+    private AudioStream _stream;
+    private bool _streamLoaded;
     private volatile bool _disposed, _paused;
     private volatile float _volume = 1f, _timeScale = 1f;
     private volatile bool _softClip = true;
@@ -100,22 +102,19 @@ public sealed class SoundOutput : IDisposable
         _image = new uint[solver.Width * solver.Height];
         _imageBack = new uint[_image.Length];
         _worker = new Thread(Work) { IsBackground = true, Name = "Sound simulation" };
-        try
+        if (!Raylib.IsAudioDeviceReady())
+            Error = "No audio device. Call Raylib.InitAudioDevice() first.";
+        else if (Interlocked.CompareExchange(ref _active, this, null) != null)
+            Error = "Another SoundOutput is already open. Dispose it first.";
+        else
         {
-            if (Bass.Init(-1, SoundClip.Rate, DeviceInitFlags.Default))
+            _stream = Raylib.LoadAudioStream(SoundClip.Rate, 16, 2);
+            _streamLoaded = IsReady = Raylib.IsAudioStreamValid(_stream);
+            if (!IsReady)
             {
-                _bassInitialized = true;
-                Bass.PlaybackBufferLength = 100;
-                Bass.UpdatePeriod = 10;
-                _callback = AudioCallback;
-                _stream = Bass.CreateStream(SoundClip.Rate, 2, BassFlags.Default, _callback);
-                IsReady = _stream != 0;
+                _active = null;
+                Error = "raylib could not open an audio stream.";
             }
-            if (!IsReady) Error = $"BASS failed: {Bass.LastError}";
-        }
-        catch (Exception ex)
-        {
-            Error = ex.Message;
         }
 
         if (IsReady)
@@ -124,7 +123,10 @@ public sealed class SoundOutput : IDisposable
             // stops it racing with clips the caller loads straight after this returns.
             engine.Render(new float[SoundEngine.BlockSamples * 2]);
             _worker.Start();
-            Bass.ChannelPlay(_stream);
+            unsafe { Raylib.SetAudioStreamCallback(_stream, &StreamCallback); }
+            // raylib pans a centred stereo stream at constant power, which takes 3 dB off both ears.
+            Raylib.SetAudioStreamVolume(_stream, MathF.Sqrt(2f));
+            Raylib.PlayAudioStream(_stream);
         }
     }
 
@@ -231,13 +233,22 @@ public sealed class SoundOutput : IDisposable
         }
     }
 
-    private int AudioCallback(int handle, IntPtr buffer, int length, IntPtr user)
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void StreamCallback(void* buffer, uint frames)
     {
-        if (_disposed) return 0;
+        var pcm = new Span<short>(buffer, (int)frames * 2);
+        // An exception escaping into native code would kill the game.
+        try
+        {
+            if (_active is { _disposed: false } output) output.AudioCallback(pcm);
+            else pcm.Clear();
+        }
+        catch { pcm.Clear(); }
+    }
 
-        int sampleCount = length / sizeof(short);
-        if (sampleCount > _pcm.Length) _pcm = new short[sampleCount];
-        short[] pcm = _pcm;
+    private void AudioCallback(Span<short> pcm)
+    {
+        int sampleCount = pcm.Length;
         float volume = _volume, step = _timeScale;
 
         lock (_ringLock)
@@ -303,8 +314,6 @@ public sealed class SoundOutput : IDisposable
             }
         }
 
-        Marshal.Copy(pcm, 0, buffer, sampleCount);
-        return length;
     }
 
     public void Dispose()
@@ -312,12 +321,13 @@ public sealed class SoundOutput : IDisposable
         if (_disposed) return;
         _disposed = true;
         if (_worker.IsAlive) _worker.Join();
-        if (_stream != 0)
+        if (_streamLoaded)
         {
-            Bass.StreamFree(_stream);
-            _stream = 0;
+            // Closing the device already stopped the callback and freed its side of things.
+            if (Raylib.IsAudioDeviceReady()) Raylib.UnloadAudioStream(_stream);
+            _streamLoaded = false;
         }
-        if (_bassInitialized) Bass.Free();
+        Interlocked.CompareExchange(ref _active, null, this);
         _solver.Dispose();
     }
 }

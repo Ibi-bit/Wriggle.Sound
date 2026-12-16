@@ -1,4 +1,4 @@
-using ManagedBass;
+using Raylib_cs;
 
 namespace Wriggle.Sound;
 
@@ -87,7 +87,7 @@ public sealed class SoundClip
 
     public static bool IsSupported(string path) => Extensions.Contains(Path.GetExtension(path).ToLowerInvariant());
 
-    /// <summary>Loads any file BASS can decode, or raw 44.1 kHz mono s16le for .pcm. BASS must be initialised.</summary>
+    /// <summary>Loads any file raylib or ffmpeg can decode, or raw 44.1 kHz mono s16le for .pcm.</summary>
     public static SoundClip Load(string path, ISoundSolver solver)
     {
         float[] mono = Path.GetExtension(path).Equals(".pcm", StringComparison.OrdinalIgnoreCase)
@@ -242,7 +242,7 @@ public sealed class SoundClip
         return data;
     }
 
-    private static float[] DecodeWithFfmpeg(string path, Errors bassError)
+    private static float[] DecodeWithFfmpeg(string path)
     {
         var info = new System.Diagnostics.ProcessStartInfo("ffmpeg") { RedirectStandardOutput = true };
         foreach (string arg in new[] { "-v", "error", "-nostdin", "-i", path, "-vn", "-t", "600", "-ac", "1", "-ar", "44100", "-f", "f32le", "-" })
@@ -257,51 +257,91 @@ public sealed class SoundClip
                 return System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(bytes.GetBuffer().AsSpan(0, (int)bytes.Length)).ToArray();
         }
         catch (System.ComponentModel.Win32Exception) { } // ffmpeg not installed
-        throw new InvalidDataException($"Could not decode {Path.GetFileName(path)} (BASS: {bassError}; ffmpeg could not read it either).");
+        throw new InvalidDataException($"Could not decode {Path.GetFileName(path)} (wav, mp3 and ogg work as they are; other formats need ffmpeg on PATH).");
     }
 
-    private static float[] Decode(string path)
+    /// <summary>mp3 encoders pad both ends and note how much in the LAME header, which raylib doesn't read.</summary>
+    private static float[] TrimMp3Padding(string path, float[] samples)
     {
-        int stream = Bass.CreateStream(path, 0, 0, BassFlags.Decode | BassFlags.Float);
-        if (stream == 0) return DecodeWithFfmpeg(path, Bass.LastError);
+        byte[] head = new byte[4];
+        using var file = File.OpenRead(path);
+        if (file.ReadAtLeast(head, 4, false) < 4) return samples;
+        long start = 0;
+        if (head.AsSpan(0, 3).SequenceEqual("ID3"u8))
+        {
+            byte[] size = new byte[6];
+            if (file.ReadAtLeast(size, 6, false) < 6) return samples;
+            start = 10 + (size[2] << 21 | size[3] << 14 | size[4] << 7 | size[5]);
+        }
+        file.Position = start;
+        byte[] frame = new byte[512];
+        int got = file.ReadAtLeast(frame, frame.Length, false);
+        int tag = frame.AsSpan(0, got).IndexOf("Xing"u8);
+        if (tag < 0) tag = frame.AsSpan(0, got).IndexOf("Info"u8);
+        if (tag < 4 || tag + 8 > got) return samples;
+
+        int flags = frame[tag + 7];
+        int lame = tag + 8 + ((flags & 1) != 0 ? 4 : 0) + ((flags & 2) != 0 ? 4 : 0) + ((flags & 4) != 0 ? 100 : 0) + ((flags & 8) != 0 ? 4 : 0);
+        if ((flags & 1) == 0 || lame + 24 > got) return samples;
+        int frames = frame[tag + 8] << 24 | frame[tag + 9] << 16 | frame[tag + 10] << 8 | frame[tag + 11];
+        int perFrame = (frame[1] >> 3 & 3) == 3 ? 1152 : 576; // MPEG-1, otherwise MPEG-2
+        int delay = frame[lame + 21] << 4 | frame[lame + 22] >> 4;
+        int padding = (frame[lame + 22] & 15) << 8 | frame[lame + 23];
+
+        // The header frame itself decodes as silence, and the decoder adds 529 samples of its own.
+        int from = perFrame + delay + 529;
+        long length = (long)frames * perFrame - delay - padding;
+        if (length <= 0 || from >= samples.Length) return samples;
+        return samples[from..(int)Math.Min(samples.Length, from + length)];
+    }
+
+    // What raylib's stock build reads. Everything else goes to ffmpeg.
+    private static readonly string[] NativeExtensions = [".wav", ".mp3", ".ogg"];
+
+    private static unsafe float[] Decode(string path)
+    {
+        if (!NativeExtensions.Contains(Path.GetExtension(path).ToLowerInvariant())) return DecodeWithFfmpeg(path);
+        Wave wave = Raylib.LoadWave(path);
+        if (wave.Data == null || wave.SampleCount == 0) return DecodeWithFfmpeg(path);
+
+        float[] source;
+        int frequency = (int)wave.SampleRate;
         try
         {
-            ChannelInfo info = Bass.ChannelGetInfo(stream);
-            var raw = new List<float>();
-            float[] chunk = new float[16384 * info.Channels];
-            int read;
-            while ((read = Bass.ChannelGetData(stream, chunk, chunk.Length * 4)) > 0)
+            int channels = (int)wave.Channels;
+            // ten minutes is plenty
+            int frames = (int)Math.Min(wave.SampleCount, frequency * 600L);
+            float* samples = Raylib.LoadWaveSamples(wave);
+            source = new float[frames];
+            for (int i = 0; i < frames; i++)
             {
-                for (int i = 0; i + info.Channels <= read / 4; i += info.Channels)
-                {
-                    float sum = 0f;
-                    for (int c = 0; c < info.Channels; c++) sum += chunk[i + c];
-                    raw.Add(sum / info.Channels);
-                }
-                if (raw.Count > info.Frequency * 600L) break; // ten minutes is plenty
+                float sum = 0f;
+                for (int c = 0; c < channels; c++) sum += samples[i * channels + c];
+                source[i] = sum / channels;
             }
-
-            float[] source = raw.ToArray();
-            if (info.Frequency == Rate) return source;
-            if (info.Frequency > Rate)
-            {
-                var lp = Biquad.LowPass(Rate * 0.45f, info.Frequency);
-                lp.RunZeroPhase(source);
-            }
-            double step = info.Frequency / (double)Rate;
-            float[] output = new float[(int)(source.Length / step)];
-            for (int i = 0; i < output.Length; i++)
-            {
-                double pos = i * step;
-                int k = (int)pos;
-                float next = k + 1 < source.Length ? source[k + 1] : source[k];
-                output[i] = source[k] + (next - source[k]) * (float)(pos - k);
-            }
-            return output;
+            Raylib.UnloadWaveSamples(samples);
         }
         finally
         {
-            Bass.StreamFree(stream);
+            Raylib.UnloadWave(wave);
         }
+
+        if (Path.GetExtension(path).Equals(".mp3", StringComparison.OrdinalIgnoreCase)) source = TrimMp3Padding(path, source);
+        if (frequency == Rate) return source;
+        if (frequency > Rate)
+        {
+            var lp = Biquad.LowPass(Rate * 0.45f, frequency);
+            lp.RunZeroPhase(source);
+        }
+        double step = frequency / (double)Rate;
+        float[] output = new float[(int)(source.Length / step)];
+        for (int i = 0; i < output.Length; i++)
+        {
+            double pos = i * step;
+            int k = (int)pos;
+            float next = k + 1 < source.Length ? source[k + 1] : source[k];
+            output[i] = source[k] + (next - source[k]) * (float)(pos - k);
+        }
+        return output;
     }
 }

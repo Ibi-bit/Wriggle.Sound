@@ -31,36 +31,12 @@ _sound.Dispose();
 
 ## Footsteps
 
-Modelled on [Presence Footsteps](https://github.com/Sollace/Presence-Footsteps): steps fire on distance covered, with walk and run takes, a scuff on stopping or turning back, a double hit on landing and a little random pitch and volume.
-
-```csharp
-// OnEnter
-_floors = _sound.LoadFootsteps(Path.Combine(AppContext.BaseDirectory, "Content/audio/footsteps"));
-_mine   = new Footsteps(_floors);
-_theirs = new Footsteps(_floors);   // one per character
-
-// Update (positions and movement in tiles)
-_sound.UpdateOwnFootsteps(_mine, dt, player.Moved, "wood", airborne: player.InAir, sneaking: player.Sneaking);
-_sound.UpdateFootsteps(_theirs, dt, npc.TilePosition, npc.Moved, "concrete");
-```
-
-Recordings for `concrete`, `grass`, `gravel`, `lino`, `marble`, `rug`, `squeakywood` and `wood` are included and copied to `Content/audio/footsteps/` in your build output. They are from Presence Footsteps, included with permission, under PolyForm Shield 1.0.0 (see [`footsteps/LICENSE.md`](footsteps/LICENSE.md)); keep that file with them if you redistribute them.
-
-To add your own, a floor material is a folder of audio files, named by event:
-
-```
-Content/audio/footsteps/
-  wood/   wood_walk1.ogg  wood_walk2.ogg  wood_run1.ogg  wood_wander1.ogg ...
-  gravel/ gravel_walk1.ogg ...  gravel_land1.ogg ...
-```
-
-Only `_walk` is required. `_run`, `_wander` (scuff) and `_land` are optional.
+Footsteps are a separate module built on this one: `Wriggle.Footsteps`.
 
 ## Requirements and limits
 
-- .NET 8, Linux x64 (only the Linux `libbass.so` is bundled).
-- [BASS](https://www.un4seen.com/) is free for non-commercial use. **A commercial game needs a BASS licence.**
-- `ffmpeg` on PATH is optional, for formats BASS can't decode (m4a, opus, video).
+- .NET 8 and Raylib-cs 7.0.1. Audio output and decoding go through raylib (zlib licence), so call `Raylib.InitAudioDevice()` before creating a `SoundWorld`. Tested on Linux x64; Windows and macOS are untested.
+- wav, mp3 and ogg load as they are. `ffmpeg` on PATH is needed for anything else (flac, m4a, opus, video).
 - One `SoundWorld` at a time. Up to 512 simultaneous sounds. Emitters don't move once started.
 - 2D, one wall material, no HRTF (front and back sound the same).
 
